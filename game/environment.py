@@ -25,8 +25,15 @@ class Building(ABC):
 class Environment(object):
     def __init__(self):
         #TODO: not best-practice to do io in constructor
-        with open('../config/initial_state.json') as fp:
-            self.state_dict = json.load(fp)
+        try:
+            with open('../config/initial_state.json') as fp:
+                self.state_dict = json.load(fp)
+        except FileNotFoundError:
+             # Fallback for when running from root or different structure
+             import os
+             path = os.path.join(os.environ.get('SETTLER_PATH', '.'), 'config/initial_state.json')
+             with open(path) as fp:
+                self.state_dict = json.load(fp)
 
         self.produced_dict = {'wood': 0, 'plank': 0}
 
@@ -36,15 +43,16 @@ class Environment(object):
         self.tick = 0
         self.latest_state_tick = 0
 
-        self.landscape_occupation = np.zeros((rows, cols), np.int)
-        self.landscape_resource_amount = np.zeros((rows, cols), np.int)
-        self.owned_terrain = np.zeros((rows, cols), np.int)
+        self.landscape_occupation = np.zeros((rows, cols), int)
+        self.landscape_resource_amount = np.zeros((rows, cols), int)
+        self.owned_terrain = np.zeros((rows, cols), int)
 
         #TODO: are these environment or to be moved to game?
         buildings_conf, _, _ = parse_buildings()
         self._building_factory = ActualBuildingFactory(buildings_conf)
         self.buildings = []
         self.availableCarrier = 0
+        self.busy_carriers = []
 
         self.settler_score_penalty = 0
 
@@ -75,7 +83,14 @@ class Environment(object):
 
     #TODO: should this be in game rather than environment?
     def increment_tick(self):
-        self.availableCarrier = self.state_dict['carrier']
+        # Handle busy carriers
+        new_busy_carriers = []
+        for ticks in self.busy_carriers:
+            if ticks > 1:
+                new_busy_carriers.append(ticks - 1)
+        self.busy_carriers = new_busy_carriers
+
+        self.availableCarrier = self.state_dict['carrier'] - len(self.busy_carriers)
         self.tick += 1
         self.settler_score_penalty += self.state_dict['settler']+self.get_num_constructions()*5 #10 was way too much, i guess
         #TODO: is order important?
@@ -91,16 +106,53 @@ class Environment(object):
     def materialAvailable(self, material):
         return self.state_dict[material] > 0
 
-    def acquireMaterial(self, material):
+    def get_nearest_storage_distance(self, coordinate):
+        min_dist = float('inf')
+        found = False
+        for b in self.buildings:
+            # Assuming Base and Storehouse are storage buildings.
+            # We can also check config but names are standard here.
+            # "Base" objectid=1, "Storehouse" objectid=5
+            b_name = b.__class__.__name__ # Actually the class name might be different from config key?
+            # Building factory creates instances of classes defined in building.py or dynamic?
+            # ActualBuildingFactory creates generic Building instances? No, it uses config.
+            # But the `Building` class has `config`.
+            # We can check b.config keys or name if available.
+            # b has `coordinate`.
+            # Let's check how we identify building type.
+            # We can infer from objectid or look at config name?
+            # The config passed to Building constructor is the specific building config.
+            # Let's check keys in config.
+            is_storage = False
+            if 'carrier' in b.config and b.config['carrier'] > 0: # Base and Storehouse have carriers
+                 is_storage = True
+
+            if is_storage:
+                dist = np.sqrt((b.coordinate[0] - coordinate[0])**2 + (b.coordinate[1] - coordinate[1])**2)
+                if dist < min_dist:
+                    min_dist = dist
+                    found = True
+
+        return min_dist if found else 0
+
+    def acquireMaterial(self, material, coordinate=None):
         self.state_dict[material] -= 1
         #self.state_dict["consumed_%s"%(material)] += 1
         self.availableCarrier -= 1
+        if coordinate:
+            dist = self.get_nearest_storage_distance(coordinate)
+            if dist > 0:
+                self.busy_carriers.append(int(dist))
         return material
 
-    def addMaterial(self, material):
+    def addMaterial(self, material, coordinate=None):
         self.state_dict[material] += 1
         self.produced_dict[material] += 1
         self.availableCarrier -= 1
+        if coordinate:
+            dist = self.get_nearest_storage_distance(coordinate)
+            if dist > 0:
+                self.busy_carriers.append(int(dist))
 
     def check_coordinates_buildable(self, coordinate):
         return self.landscape_occupation[coordinate] == 0 and self.owned_terrain[coordinate] # and coordinate not in [b.coordinate for b in self.buildings]
@@ -161,9 +213,10 @@ class Environment(object):
         if coordinate[1]+radius >= cols:
             try_radius.append(cols-coordinate[1])
         for rad in sorted(set(try_radius)):
-            if self.doFindReduceRessource(ressource, coordinate, rad, reduce):
-                return True
-        return False
+            dist = self.doFindReduceRessource(ressource, coordinate, rad, reduce)
+            if dist is not None:
+                return dist
+        return None
 
     def doFindReduceRessource(self, ressource, coordinate, radius, reduce=True):
         ressourceid = 8 # wood
@@ -171,14 +224,38 @@ class Environment(object):
         amount = self.reduceArrayToRadius(self.landscape_resource_amount, coordinate, radius)
         result = np.where(occupation == 8)
         if not len(result[0]):
-            return False
+            return None
+
+        # Calculate distance to the found resource
+        # result gives indices in the reduced array
+        # we need to map them back to global coordinates to calculate distance properly?
+        # Or just calculate relative distance in the reduced array.
+        # The center of the reduced array (where building is) depends on boundaries.
+
+        # reduced array is array[x_start:x_end, y_start:y_end]
+        # x_start = max(coordinate[0]-radius, 0)
+        # y_start = max(coordinate[1]-radius, 0)
+
+        x_start = max((coordinate[0]-radius),0)
+        y_start = max((coordinate[1]-radius),0)
+
+        # Found resource at reduced index:
+        rel_x = result[0][0]
+        rel_y = result[1][0]
+
+        # Absolute coords of resource:
+        abs_x = x_start + rel_x
+        abs_y = y_start + rel_y
+
+        distance = np.sqrt((abs_x - coordinate[0])**2 + (abs_y - coordinate[1])**2)
+
         if reduce:
             amount[result[0][0],result[1][0]] -= 1
             if amount[result[0][0],result[1][0]] == 0:
                 occupation[result[0][0],result[1][0]] = 0
                 #TODO: should this event be thrown here?
                 self.add_ui_event(UiEvent.DELETE_CELL, (coordinate[0]+result[0][0]-(occupation.shape[0]-1)/2,coordinate[1]+result[1][0]-(occupation.shape[1]-1)/2))
-        return True
+        return distance
 
     def get_num_constructions(self):
         return len([b for b in self.buildings if b.finished == False])

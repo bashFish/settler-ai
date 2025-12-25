@@ -136,9 +136,9 @@ class Ui:
         if self._terrain_canvas:
             self.canvas.delete(self._terrain_canvas)
 
-        owned_terrain = self._environment.get_owned_terrain().astype(np.int16) #TODO: move this conversion somewhere
+        owned_terrain = self._environment.get_owned_terrain().astype(int) #TODO: move this conversion somewhere
 
-        result = rasterio.features.shapes(owned_terrain)
+        result = rasterio.features.shapes(owned_terrain.astype(np.int16)) # rasterio might still need int16 or similar
         polygon = next(result)
         if polygon[1] == 0.:
             polygon = next(result)
